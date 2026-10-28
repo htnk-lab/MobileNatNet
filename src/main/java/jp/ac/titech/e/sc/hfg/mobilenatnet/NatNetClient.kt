@@ -1526,6 +1526,8 @@ class NatNetClient {
         val markerCount = bytesToInt(data.sliceArray(offset until offset + 4), ByteOrder.LITTLE_ENDIAN)
         offset += 4
         traceDd("Marker Count : %3d".format(markerCount))
+        // Each marker name takes at least its terminating byte.
+        require(markerCount in 0..(data.size - offset)) { "bad marker set marker count $markerCount" }
         for (i in 0 until markerCount) {
             val (name, _, _) = bytesPartition(data.sliceArray(offset until data.size), "\u0000")
             offset += name.length + 1
@@ -1537,7 +1539,13 @@ class NatNetClient {
     }
 
     // Unpack a rigid body description packet
-    private fun unpackRigidBodyDescription(data: ByteArray, major: Int, minor: Int): Pair<Int, RigidBodyDescription> {
+    // declaredSize: the dataset byte count Motive sends from NatNet 4.1 on, or null before that.
+    private fun unpackRigidBodyDescription(
+        data: ByteArray,
+        major: Int,
+        minor: Int,
+        declaredSize: Int? = null
+    ): Pair<Int, RigidBodyDescription> {
         val rbDesc = RigidBodyDescription()
         var offset = 0
 
@@ -1568,8 +1576,14 @@ class NatNetClient {
 
         traceDd("\tPosition          : [%3.2f, %3.2f, %3.2f]".format(pos[0], pos[1], pos[2]))
 
-        // Orientation offset (Version 4.2 and higher)
-        if (((major == 4) && (minor >= 2)) || (major > 4) || (major == 0)) {
+        // Orientation offset (Version 4.2 and higher). The version alone is not enough: Motive
+        // 3.4.1 reports NatNet 4.2 but sends descriptions without it, and reading 16 bytes that
+        // aren't there turns the marker count into garbage. When Motive declares the dataset
+        // size, the orientation is present only if the description doesn't fit without it.
+        val orientationByVersion = ((major == 4) && (minor >= 2)) || (major > 4) || (major == 0)
+        val hasOrientation = orientationByVersion &&
+                (declaredSize == null || rbDescriptionLength(data, offset) != declaredSize)
+        if (hasOrientation) {
             val quat = Quaternion.unpack(data.sliceArray(offset until offset + 16))
             offset += 16
             rbDesc.setRot(quat[0], quat[1], quat[2], quat[3])
@@ -1582,6 +1596,8 @@ class NatNetClient {
             val markerCount = bytesToInt(data.sliceArray(offset until offset + 4), ByteOrder.LITTLE_ENDIAN)
             offset += 4
             traceDd("\tNumber of Markers : ", markerCount)
+            // Each marker takes at least 16 bytes (offset + label); more than fit is misaligned data.
+            require(markerCount in 0..(data.size - offset) / 16) { "bad rigid body marker count $markerCount" }
 
             val markerCountRange = 0 until markerCount
             var offset1 = offset
@@ -1627,6 +1643,25 @@ class NatNetClient {
 
         traceDd("\tunpackRigidBodyDescription processed bytes: ", offset)
         return Pair(offset, rbDesc)
+    }
+
+    // Byte length of a NatNet 4.x rigid body description assuming NO orientation field, given
+    // the offset just past the position. Null if the bytes there don't form a valid marker list.
+    private fun rbDescriptionLength(data: ByteArray, offsetAfterPosition: Int): Int? {
+        if (offsetAfterPosition + 4 > data.size) return null
+        val markerCount = bytesToInt(
+            data.sliceArray(offsetAfterPosition until offsetAfterPosition + 4), ByteOrder.LITTLE_ENDIAN
+        )
+        var offset = offsetAfterPosition + 4
+        if (markerCount < 0 || markerCount > (data.size - offset) / 16) return null
+        offset += 16 * markerCount
+        repeat(markerCount) {
+            var end = offset
+            while (end < data.size && data[end] != 0.toByte()) end++
+            if (end >= data.size) return null
+            offset = end + 1
+        }
+        return offset
     }
 
     // Unpack a skeleton description packet
@@ -2093,10 +2128,14 @@ class NatNetClient {
                 bytesToInt(data.sliceArray(offset until offset + 4), ByteOrder.LITTLE_ENDIAN)
             offset += 4
             // Size in bytes (Version 4.1 and later)
+            var sizeInBytes: Int? = null
             if (((major == 4) && (minor >= 1)) || (major > 4)) {
-                val sizeInBytes = bytesToInt(data.sliceArray(offset until offset + 4), ByteOrder.LITTLE_ENDIAN)
+                sizeInBytes = bytesToInt(data.sliceArray(offset until offset + 4), ByteOrder.LITTLE_ENDIAN)
                 offset += 4
             }
+            val datasetStart = offset
+            val datasetEnd = sizeInBytes?.let { (datasetStart + it).coerceIn(datasetStart, data.size) }
+            try {
             when (dataType) {
                 0 -> {
                     traceDd("Type: 0 Markerset")
@@ -2112,9 +2151,10 @@ class NatNetClient {
                 1 -> {
                     traceDd("Type: 1 Rigid Body")
                     val (offsetTmp, dataTmp) = unpackRigidBodyDescription(
-                        data.sliceArray(offset until data.size),
+                        data.sliceArray(offset until (datasetEnd ?: data.size)),
                         major,
-                        minor
+                        minor,
+                        sizeInBytes
                     )
                     offset += offsetTmp
                     dataDescs.addData(dataTmp)
@@ -2217,6 +2257,15 @@ class NatNetClient {
                     return Pair(offset, null)
                 }
             }
+            } catch (e: RuntimeException) {
+                // A layout this client gets wrong must not take the app down. With a declared
+                // size the bad dataset can be skipped; without one the rest is unrecoverable.
+                println("ERROR: dataset $i (type $dataType) decode failed: $e")
+                if (datasetEnd == null) return Pair(offset, null)
+            }
+            // The declared size is authoritative: it keeps the next dataset aligned even when a
+            // parser consumed too much or too little.
+            if (datasetEnd != null) offset = datasetEnd
             traceDd("\t$i datasets processed of $datasetCount")
             traceDd("\t $offset bytes processed of $packetSize")
         }
@@ -2366,7 +2415,13 @@ class NatNetClient {
                         }
                     }
                 }
-                messageId = processMessage(data, printLevel)
+                // An uncaught exception here kills the whole host app, not just this thread.
+                messageId = try {
+                    processMessage(data, printLevel)
+                } catch (e: RuntimeException) {
+                    println("ERROR: dropped undecodable packet (message id $messageId): $e")
+                    messageId
+                }
 
                 data = ByteArray(0)
             }
@@ -2434,7 +2489,13 @@ class NatNetClient {
                         }
                     }
                 }
-                messageId = processMessage(data, printLevel)
+                // An uncaught exception here kills the whole host app, not just this thread.
+                messageId = try {
+                    processMessage(data, printLevel)
+                } catch (e: RuntimeException) {
+                    println("ERROR: dropped undecodable packet (message id $messageId): $e")
+                    messageId
+                }
 
                 data = ByteArray(0)
             }
@@ -2483,6 +2544,13 @@ class NatNetClient {
                 println("%s\n".format(mocapDataStr))
             }
 
+        } else if (messageId == NAT_MODELDEF && major == 0) {
+            // The connect and model-def requests go out together and Motive's replies can arrive
+            // in either order. Without ServerInfo the layout is unknown, and the major == 0
+            // fallback misreads Motive 3's descriptions badly enough to spin this thread for
+            // minutes on a garbage marker count, starving the ServerInfo reply behind it. Drop it;
+            // the handshake retry re-requests model defs until the names are bound.
+            println("Skipping NAT_MODELDEF received before NAT_SERVERINFO")
         } else if (messageId == NAT_MODELDEF) {
             trace("Message ID  : %3d NAT_MODELDEF".format(messageId))
             trace("Packet Size : %d".format(packetSize))
