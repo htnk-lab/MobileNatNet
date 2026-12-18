@@ -290,7 +290,12 @@ class NatNetClient {
         }
 
     // Set this to a callback method of your choice to receive per-rigid-body data at each frame.
-    lateinit var rigidBodyListener: (newId: Int, pos: ArrayList<Double>, rot: ArrayList<Double>, trackingValid: Boolean?) -> Unit
+    /**
+     * Called for every rigid body in every frame. [markerError] is Motive's mean marker error
+     * for the body in metres (how far its markers are from where the rigid body puts them),
+     * null before NatNet 2.0.
+     */
+    lateinit var rigidBodyListener: (newId: Int, pos: ArrayList<Double>, rot: ArrayList<Double>, trackingValid: Boolean?, markerError: Double?) -> Unit
     lateinit var newFrameListener: (dataDict: MutableMap<String, Any>) -> Unit
     lateinit var dataDescriptionsListener: (dataDescs: DataDescriptions) -> Unit
 
@@ -624,7 +629,7 @@ class NatNetClient {
 
         // Send information to any listener.
         if (::rigidBodyListener.isInitialized) {
-            rigidBodyListener.invoke(newId, pos, rot, trackingValid)
+            rigidBodyListener.invoke(newId, pos, rot, trackingValid, markerError)
         }
 
         return Pair(offset, rigidBody)
